@@ -1,0 +1,14 @@
+{
+  "OG_PUBLIC_URL": "http://localhost:8001",
+  "OG_GOOGLE_CLIENT_ID": "",
+  "OG_GOOGLE_CLIENT_SECRET": "",
+  "OG_APPLE_CLIENT_ID": "",
+  "OG_APPLE_TEAM_ID": "",
+  "OG_APPLE_KEY_ID": "",
+  "OG_APPLE_KEY_FILE": "",
+  "OG_SMTP_HOST": "",
+  "OG_SMTP_PORT": "587",
+  "OG_SMTP_FROM": "",
+  "OG_SMTP_USER": "",
+  "OG_SMTP_PASSWORD": ""
+}

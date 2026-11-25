@@ -1,0 +1,7 @@
+auth.local.json
+*.p8
+*.pem
+*.sqlite3*
+backups/
+__pycache__/
+.env

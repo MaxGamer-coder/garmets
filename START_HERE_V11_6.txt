@@ -1,0 +1,69 @@
+OTHER GARMENTS V11.6 — LOCAL ADMIN SEPARATION
+
+Keep both servers in THIS SAME extracted folder. They share store.sqlite3
+and images/. Do not run them from two separate extracted copies.
+No extra Python packages are needed for local passwords or the authenticator.
+Google/Apple, payments, email and production deployment are not enabled here.
+
+UPGRADING FROM V11.5
+1. Stop the old server (Ctrl+C) and mail worker before copying files.
+2. In the old folder, run python backup.py to create a verified DB backup.
+3. Extract V11.6 into a new folder. Copy your existing store.sqlite3 into
+   that folder if you wish to retain your accounts, orders, stock and prices.
+   Copy the old images folder's contents into the new images folder as well
+   to retain custom product images. Keep the original folder as a backup.
+   If you already made a private auth.local.json, keep it private; transfer
+   it only if needed. No live provider setup is required for this update.
+4. Start both servers from the new folder. Never expose this test build online.
+
+START THE STOREFRONT FIRST (terminal 1)
+    python server.py --port 8001
+Open http://localhost:8001 (use localhost, NOT 127.0.0.1 for the store).
+On a fresh database, create an admin password when prompted (12–128 chars).
+On an upgraded database, the previous admin password is retained.
+
+START THE PRIVATE ADMIN SERVER (terminal 2, same folder)
+    python server.py --admin --port 8002
+Open http://127.0.0.1:8002 (use 127.0.0.1, NOT localhost for admin).
+These distinct hostnames prevent the browser from sharing host-only session
+cookies. Both servers listen only on the local machine; not on your network.
+The administrator may use the store PC; remote/mobile access needs a separate
+secure deployment plan later. The storefront stays mobile responsive.
+
+FIRST ADMIN START: OFFLINE TWO-FACTOR AUTHENTICATION
+The terminal will ask you to confirm your existing administrator password.
+It then prints a private setup key. In a TOTP authenticator app (e.g. Aegis,
+Google Authenticator or Microsoft Authenticator), add an account manually:
+    Name: Other Garments Admin
+    Key: the setup key shown on YOUR terminal
+    Type: time-based (TOTP); 6 digits; 30 seconds; SHA-1 (standard defaults)
+Enter the app's current six-digit code in the terminal. Wait for a NEW code
+before the first web login. This works without an email service or Internet.
+Keep the setup key private; do not send it in chat or in a screenshot.
+On later starts, enrollment is skipped and the same authenticator works.
+Lost phone? Stop the admin process, then run:
+    python server.py --admin --port 8002 --reset-admin-2fa
+Confirm your admin password at the local terminal and enroll a new key. This
+revokes the old authenticator; old admin sessions disappear on server restart.
+If you lose the password as well, local recovery requires trusted DB access;
+there is no public password-reset endpoint for administrators.
+
+SECURITY BOUNDARIES
+- Public server rejects all administrator routes, scripts and management APIs.
+- Admin server rejects customer storefront and customer authentication routes.
+- Admin requires a separate password and a TOTP code. Reused codes rejected.
+- Five admin sign-in attempts per rolling five minutes per local IP per process.
+- Sessions expire after 15 minutes of API inactivity or 8 hours maximum.
+- Admin login and changes are logged in the Activity section.
+- Customers can still use existing email/password accounts and guest checkout.
+- Product changes and orders are synchronized through the same SQLite DB.
+- Stop BOTH servers (and mail worker if running) before restoring a backup.
+- The TOTP secret lives in the local database. Treat the database, device,
+  backup copies and terminal output as private. Protect them with filesystem
+  permissions and disk encryption where possible. No public admin registration.
+- This is logical HTTP/process separation, not OS-level isolation: both processes
+  run as the same local user and access the same database and images. A local
+  machine compromise can still compromise the store. Do not deploy this Python
+  development server directly on the Internet. Production needs HTTPS, restricted
+  admin network access, separate OS/database privileges and a security review.
+- Provider setup instructions in AUTH_SETUP.txt concern a future launch only.

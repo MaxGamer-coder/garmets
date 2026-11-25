@@ -1,0 +1,64 @@
+OTHER GARMENTS V11.5 — AUTHENTICATION SETUP
+==========================================
+
+Local preview: python server.py --port 8001
+Email/password and guest checkout work without external credentials.
+Social sign-in will remain unavailable until configured. No real payments.
+
+1. GOOGLE (recommended first)
+Install optional dependencies: python -m pip install -r requirements-auth.txt
+Open https://console.cloud.google.com/ and create/select a project.
+In Google Auth Platform configure Branding, Audience (External, testing),
+and add your own email as a test user. Create a Web application OAuth client.
+Add the authorized redirect URI exactly:
+http://localhost:8001/auth/google/callback
+Copy auth.example.json to auth.local.json in the project directory.
+Set OG_PUBLIC_URL to http://localhost:8001 and enter the Google client ID
+and secret in the matching fields. Restart the server. Open only localhost:8001.
+Do not share credentials in chat, source control, or screenshots.
+Once hosted, add the real HTTPS callback URL and update OG_PUBLIC_URL.
+Provider setup: https://developers.google.com/identity/openid-connect/openid-connect
+
+2. APPLE (later, once a domain is available)
+Requires Apple Developer setup, an eligible primary App ID, Services ID,
+Team ID, key ID, .p8 private key and registered HTTPS domain/return URL.
+Callback: https://YOUR-REAL-DOMAIN/auth/apple/callback
+Set OG_APPLE_CLIENT_ID to the Services ID, OG_APPLE_TEAM_ID to Team ID,
+OG_APPLE_KEY_ID to key ID and OG_APPLE_KEY_FILE to the private key file path.
+Keep the private key outside the web directory and never distribute it.
+Apple is intentionally unavailable on HTTP localhost. HTTPS reverse proxy
+and production configuration require testing before public use.
+https://developer.apple.com/help/account/capabilities/configure-sign-in-with-apple-for-the-web/
+
+3. EMAIL DELIVERY
+Choose an actual transactional email or SMTP provider; verify its sender.
+Set OG_SMTP_HOST, OG_SMTP_PORT (STARTTLS, normally 587), OG_SMTP_FROM,
+OG_SMTP_USER and OG_SMTP_PASSWORD in auth.local.json. Configure a public HTTPS
+OG_PUBLIC_URL before sending links to customers. Local test links only work
+on the machine running the server. Restart the server after configuration.
+Preview local queue: python mail_tools.py --preview (contains private links).
+Send once: python mail_tools.py
+Run ongoing queue worker: python mail_tools.py --watch (one worker only).
+Verify the recipient list and remove test messages BEFORE enabling SMTP.
+Use a disposable test database when validating live send. Delivery retries may
+duplicate mail if delivery succeeds but a database update fails.
+
+4. ACCOUNT BEHAVIOR
+30-day Remember me for email login, otherwise eight-hour sessions. Sessions
+are hashed in SQLite and revoked on logout/reset/password change. Old V11.4
+sessions will require re-login. Social logins create or reuse a provider-bound
+account. Existing accounts with matching emails are NOT automatically linked:
+use the original login method. Explicit account linking is a future feature.
+Email verification is optional during the local demonstration. Social provider
+identity uses signature, issuer, audience, expiration, nonce and single-use
+state checking. Google uses PKCE. Actual provider consent and token exchange
+must be tested with real credentials. Apple may not supply the name, which can
+be set in profile settings. No provider secrets are returned to the browser.
+
+5. UPGRADE
+Stop prior server. Make a database backup. Extract the new files in a new folder.
+Copy your existing store.sqlite3 and any uploaded product images from the older
+installation if you need to keep changes. Run python server.py --port 8001.
+Do not copy old frontend scripts over the new files. Do not share auth.local.json,
+private keys, database backups, or exported email queue with customers.
+This remains a local demo server, not a hardened production web server.
