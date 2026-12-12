@@ -1,0 +1,27 @@
+OTHER GARMENTS — FULL CLIENT HANDOVER / LAUNCH CANDIDATE
+========================================================
+
+For a LOCAL DEMONSTRATION:
+  1. Extract this complete folder (do not run from inside the ZIP).
+  2. Install Python 3.11+.
+  3. Double-click START_STOREFRONT.bat, or run python server.py --port 8001.
+  4. Create your OWN long private administrator password when requested.
+  5. Open http://localhost:8001 on the SAME computer.
+  6. Double-click START_ADMIN.bat for the private dashboard at http://127.0.0.1:8002.
+  7. Follow on-screen authenticator enrollment instructions for six-digit 2FA.
+
+NO REAL PAYMENTS TAKE PLACE in this default configuration.
+
+For live launch:
+  1. Read LAUNCH_CHECKLIST.md and PAYMENTS_SETUP.md.
+  2. Have the owner approve all product/price/stock information, photographs, and policies.
+  3. Owner must register the domain, hosting and his OWN verified Payfast account.
+  4. Set up a secure public deployment with HTTPS, email and tested Payfast sandbox.
+  5. Obtain sign-off and complete production testing before enabling live payments.
+
+For developers:
+  README.md / DEPLOYMENT_GUIDE.md / RELEASE_NOTES.md / test_release.py
+  Python 3.11+ ; browser support; requirements-auth.txt for optional Google/Apple OAuth.
+
+The app is a tested local launch candidate, NOT a publicly deployed store.
+Do not publish personal data, merchant secrets, the SQLite database, or private customer photos to GitHub.

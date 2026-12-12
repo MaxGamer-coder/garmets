@@ -5,3 +5,14 @@ auth.local.json
 backups/
 __pycache__/
 .env
+.env.*
+auth.local.json
+*.key
+*.log
+*.zip
+qa-*.png
+# Owner-supplied fashion photographs are excluded from the public GitHub copy:
+images/
+
+dist/
+*.pyc

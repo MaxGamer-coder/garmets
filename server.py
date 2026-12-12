@@ -1,29 +1,42 @@
-import re, base64, os, json, sqlite3, secrets, getpass, hmac, hashlib, time, threading, collections, math, struct, contextlib, logging
+import re, base64, os, shutil, json, sqlite3, secrets, getpass, hmac, hashlib, time, threading, collections, math, struct, contextlib, logging
 from pathlib import Path
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, parse_qsl
+from decimal import Decimal
+import payfast
 import auth_config as auth
 from pricing import suggested_price, valid_price
 from mail_tools import enqueue
 if not __debug__: raise SystemExit('Run without -O: request validation uses assertions.')
 import argparse
-parser=argparse.ArgumentParser(description="Other Garments V11.6 local servers")
+parser=argparse.ArgumentParser(description="Other Garments launch candidate (local or reverse-proxied)")
 parser.add_argument("--port",type=int)
+parser.add_argument("--host",default=os.getenv("OG_BIND_HOST","127.0.0.1"),help="Bind address (Render uses 0.0.0.0)")
 parser.add_argument("--admin",action="store_true",help="Run private administration server only")
 parser.add_argument("--reset-admin-2fa",action="store_true",help="Re-enrol authenticator locally; requires admin password")
 parser.add_argument("--store-port",type=int,default=8001,help="Storefront port for links sent by the admin server")
 args=parser.parse_args() if __name__=="__main__" else parser.parse_args([])
 ADMIN_MODE=args.admin
-PORT=args.port or (8002 if ADMIN_MODE else 8001)
+PORT=args.port or int(os.getenv("PORT",0)) or (8002 if ADMIN_MODE else 8001)
 STORE_PORT=args.store_port if ADMIN_MODE else PORT
 PUBLIC_URL=auth.public_url(STORE_PORT)
+payfast.check_startup(PUBLIC_URL) if not ADMIN_MODE else None
 HTTPS=PUBLIC_URL.startswith("https://")
 LOCAL_HOST=("127.0.0.1" if ADMIN_MODE else "localhost")+f":{PORT}"
 LOCAL_ORIGIN="http://"+LOCAL_HOST
+# On a public deployment Caddy passes the exact canonical Host. Local host stays usable.
+ALLOWED_STORE_HOSTS={LOCAL_HOST,urlsplit(PUBLIC_URL).netloc}
+if os.getenv("RENDER_EXTERNAL_HOSTNAME"):
+ ALLOWED_STORE_HOSTS.add(os.environ["RENDER_EXTERNAL_HOSTNAME"].lower())
+ALLOWED_STORE_HOSTS.update(h.strip().lower() for h in os.getenv("OG_ALLOWED_HOSTS", "").split(",") if h.strip())
 if args.reset_admin_2fa and not ADMIN_MODE:parser.error("--reset-admin-2fa requires --admin")
 ROOT=Path(__file__).resolve().parent
 os.chdir(ROOT)
-DB=ROOT/'store.sqlite3'
+DATA_ROOT=Path(os.getenv('OG_DATA_DIR',str(ROOT))).resolve()
+DATA_ROOT.mkdir(parents=True,exist_ok=True)
+DB=DATA_ROOT/'store.sqlite3'
+UPLOADS=DATA_ROOT/'images'
+UPLOADS.mkdir(parents=True,exist_ok=True)
 @contextlib.contextmanager
 def db():
  c=sqlite3.connect(DB,timeout=10); c.row_factory=sqlite3.Row
@@ -41,7 +54,7 @@ with db() as c:
  # Preserve product IDs, stock, archived status, orders, customer records and settings.
  if not c.execute("SELECT 1 FROM config WHERE key='v9_pricing_applied'").fetchone():
   if existing_db:
-   folder=ROOT/'backups'; folder.mkdir(exist_ok=True)
+   folder=DATA_ROOT/'backups'; folder.mkdir(exist_ok=True)
    with sqlite3.connect(folder/f'pre-v9-{time.time_ns()}.sqlite3') as backup:
     c.backup(backup)
   c.execute('BEGIN IMMEDIATE')
@@ -105,8 +118,9 @@ ADMIN_IDLE=900
 ADMIN_MAX=28800
 ADMIN_GET={'/api/admin/catalogue','/api/admin/settings','/api/admin/reviews','/api/admin/analytics','/api/admin/orders','/api/admin/audit'}
 ADMIN_POST={'/api/login','/api/logout','/api/admin/product','/api/admin/order','/api/admin/settings','/api/admin/review'}
-STORE_GET={'/','/index.html','/product.html','/style.css','/customer-v115.js','/app-v116.js','/style-v115.css','/visual.js','/policies.html','/api/products','/api/settings','/api/reviews','/api/customer','/api/auth/config','/auth/google/start','/auth/apple/start','/auth/google/callback'}
-STORE_POST={'/api/customer/register','/api/customer/login','/api/customer/logout','/api/customer/forgot','/api/customer/resend','/api/customer/reset','/api/customer/verify','/api/customer/profile','/api/customer/password','/api/restock','/api/customer/review','/api/track','/api/orders','/api/quote','/auth/apple/callback'}
+STORE_STATIC={'/','/index.html','/product.html','/style.css','/customer-v115.js','/app-v1161.js','/style-v115.css','/visual.js','/policies.html'}
+STORE_GET={'/healthz','/api/payment/config','/','/index.html','/product.html','/style.css','/customer-v115.js','/app-v1161.js','/style-v115.css','/visual.js','/policies.html','/api/products','/api/settings','/api/reviews','/api/customer','/api/auth/config','/auth/google/start','/auth/apple/start','/auth/google/callback'}
+STORE_POST={'/api/payment/start','/api/customer/register','/api/customer/login','/api/customer/logout','/api/customer/forgot','/api/customer/resend','/api/customer/reset','/api/customer/verify','/api/customer/profile','/api/customer/password','/api/restock','/api/customer/review','/api/track','/api/orders','/api/quote','/auth/apple/callback'}
 ADMIN_STATIC={'/','/admin.html','/admin-v116.js','/admin-v116.css'}
 def totp(secret,step):
  key=base64.b32decode(secret+'='*((-len(secret))%8))
@@ -153,7 +167,20 @@ def permitted(ip,path):
   if len(q)>=limit:return False
   q.append(now);return True
 
+def expire_unpaid(c):
+ """Release abandoned checkout reservations, but retain orders for reconciliation.
+
+ A late provider confirmation goes to PAYFAST_REVIEW, NEVER auto-fulfilment.
+ """
+ now=time.time()
+ for row in c.execute('SELECT id,data FROM orders').fetchall():
+  order=json.loads(row['data'])
+  if order.get('status')=='Pending' and order.get('payment') in ('PAYFAST_PENDING','PAYFAST_SANDBOX_PENDING') and order.get('payment_expires',now+1)<now:
+   order.update(status='Cancelled',payment='PAYFAST_EXPIRED',payment_note='Checkout expired before a confirmed payment. Check provider account for any late payment.')
+   c.execute('UPDATE orders SET data=? WHERE id=?',(json.dumps(order),row['id']))
+
 def reserved(c):
+ expire_unpaid(c)
  totals=collections.Counter(); variants=collections.Counter()
  for r in c.execute('SELECT data FROM orders'):
   o=json.loads(r[0])
@@ -226,7 +253,8 @@ class Handler(SimpleHTTPRequestHandler):
   self.send_header('X-Frame-Options','DENY')
   self.send_header('Referrer-Policy','no-referrer')
   self.send_header('Permissions-Policy','camera=(), microphone=(), geolocation=()')
-  self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+  form_targets=" 'self' https://sandbox.payfast.co.za https://www.payfast.co.za" if payfast.mode()!='demo' else " 'self'"
+  self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action"+form_targets)
   if urlsplit(self.path).path.startswith('/api/') or urlsplit(self.path).path.endswith('.html') or urlsplit(self.path).path=='/' or urlsplit(self.path).path.endswith(('.js','.css')):self.send_header('Cache-Control','no-store')
   if urlsplit(self.path).path.startswith('/images/'):self.send_header('Cache-Control','public, max-age=3600, must-revalidate')
   super().end_headers()
@@ -245,7 +273,9 @@ class Handler(SimpleHTTPRequestHandler):
     if min(until,idle)<=now:sessions.pop(k,None)
    if key not in sessions:return False
    until,_=sessions[key];sessions[key]=(until,now+ADMIN_IDLE);return True
- def host_ok(self):return self.headers.get_all('Host',[])==[LOCAL_HOST]
+ def host_ok(self):
+  hosts=self.headers.get_all('Host',[])
+  return len(hosts)==1 and hosts[0] in ([LOCAL_HOST] if ADMIN_MODE else ALLOWED_STORE_HOSTS)
  def image_path(self,path):return bool(re.fullmatch(r'/images/[0-9]+\.webp',path))
  def cookie(self,name):
   return next((x.strip().split('=',1)[1] for x in self.headers.get('Cookie','').split(';') if x.strip().startswith(name+'=')), '')
@@ -289,13 +319,26 @@ class Handler(SimpleHTTPRequestHandler):
   self.send_error(403)
   return None
  def do_GET(self):
-  if not self.host_ok():return self.send_error(403,'Invalid host; use the address printed in the terminal')
   path=urlsplit(self.path).path
+  if path=='/healthz' and not ADMIN_MODE:return self.sendjson({'ok':True,'service':'other-garments-api'})
+  if not self.host_ok():return self.send_error(403,'Invalid host')
   if ADMIN_MODE:
    if path not in ADMIN_GET and path not in ADMIN_STATIC:return self.send_error(404)
    if path=='/':self.path='/admin.html';path='/admin.html'
    if path in ADMIN_STATIC:return super().do_GET()
-  elif path not in STORE_GET and not self.image_path(path):return self.send_error(404)
+  else:
+   if path=='/healthz':return self.sendjson({'ok':True,'service':'other-garments-api'})
+   if re.fullmatch(r'/api/media/[0-9]+\.webp',path):
+    filename=path.rsplit('/',1)[-1]
+    file=UPLOADS/filename
+    if not file.is_file():file=ROOT/'images'/filename
+    if not file.is_file():return self.send_error(404)
+    size=file.stat().st_size
+    self.send_response(200);self.send_header('Content-Type','image/webp');self.send_header('Content-Length',str(size));self.send_header('Cache-Control','public, max-age=60');self.end_headers()
+    with file.open('rb') as stream:shutil.copyfileobj(stream,self.wfile)
+    return
+   if path in STORE_STATIC or self.image_path(path):return super().do_GET()
+   if path not in STORE_GET and not re.fullmatch(r'/api/media/[0-9]+\.webp',path):return self.send_error(404)
   if path in ('/auth/google/start' ,'/auth/apple/start'):return self.social_start(path.split('/')[2],parse_qs(urlsplit(self.path).query))
   if path=='/auth/google/callback':return self.social_callback('google',parse_qs(urlsplit(self.path).query))
   if path=='/api/auth/config':return self.sendjson({'google':auth.configured('google',PORT),'apple':auth.configured('apple',PORT),'email_configured':bool(os.getenv('OG_SMTP_HOST') and os.getenv('OG_SMTP_FROM'))})
@@ -307,6 +350,7 @@ class Handler(SimpleHTTPRequestHandler):
    if path=='/api/reviews': return self.sendjson([dict(r) for r in c.execute('SELECT product,rating,body FROM reviews WHERE approved=1')])
    if path=='/api/products': return self.sendjson([dict(p,sold=unavailable(p)) for r in c.execute('SELECT data FROM products') if not (p:=json.loads(r['data'])).get('archived')])
    if path=='/api/settings': return self.sendjson({'banner': setting(c,'banner','')})
+   if path=='/api/payment/config':return self.sendjson({'mode':payfast.mode(), 'enabled':payfast.mode()!='demo'})
    if path=='/api/admin/audit' and self.admin():return self.sendjson([dict(r) for r in c.execute('SELECT action,created FROM admin_audit ORDER BY id DESC LIMIT 100')])
    if path=='/api/admin/catalogue' and self.admin(): return self.sendjson([json.loads(r[0]) for r in c.execute('SELECT data FROM products')])
    if path=='/api/admin/settings' and self.admin(): return self.sendjson({'banner':setting(c,'banner',''),'codes':setting(c,'codes',{})})
@@ -321,11 +365,12 @@ class Handler(SimpleHTTPRequestHandler):
    if path=='/api/admin/orders': return self.sendjson([json.loads(r['data']) for r in c.execute('SELECT data FROM orders')]) if self.admin() else self.sendjson({'error':'Login required'},401)
   if path.startswith('/api/admin/') and not self.admin(): return self.sendjson({'error':'Login required'},401)
   if path.startswith('/api/'):return self.sendjson({'error':'Not found'},404)
-  if path in ('/','/index.html','/product.html','/app.js','/style.css','/admin.html','/admin.js','/customer.js','/customer-v115.js','/app-v115.js','/style-v115.css','/visual.js','/policies.html') or (path.startswith('/images/') and path.split('/')[-1].removesuffix('.webp').isdigit() and path.endswith('.webp') and path.count('/')==2): return super().do_GET()
   self.send_error(404)
  def do_POST(self):
   if not self.host_ok():return self.send_error(403,'Invalid host')
   path=urlsplit(self.path).path
+  if path=='/api/payment/payfast/itn' and not ADMIN_MODE:
+   return self.handle_payfast_itn()
   if path not in (ADMIN_POST if ADMIN_MODE else STORE_POST):return self.send_error(404)
   if ADMIN_MODE and self.headers.get('Origin') not in (None,LOCAL_ORIGIN):return self.sendjson({'error':'Invalid admin origin'},403)
   if path=='/auth/apple/callback':
@@ -342,11 +387,56 @@ class Handler(SimpleHTTPRequestHandler):
    self.response=({'error':'Request could not be completed. Please retry.'},503,None)
   finally:self.defer=False
   if self.response:self.sendjson(*self.response)
+ def handle_payfast_itn(self):
+  # Server-to-server callback; browser return_url never marks an order paid.
+  if not self.host_ok() or payfast.mode()=='demo':return self.send_error(404)
+  if payfast.mode()=='live':
+   # Only the trusted localhost reverse proxy can send X-Forwarded-For.
+   peer=self.client_address[0]
+   source=self.headers.get('X-Forwarded-For','').split(',')[0].strip() if peer in ('127.0.0.1','::1') else peer
+   if not payfast.valid_source(source):return self.send_error(403,'Unrecognised Payfast source')
+  try:
+   if self.headers.get('Transfer-Encoding') or self.headers.get_content_type()!='application/x-www-form-urlencoded':return self.send_error(415)
+   n=int(self.headers.get('Content-Length','0'))
+   if not (0<n<=25000):return self.send_error(413)
+   pairs=parse_qsl(self.rfile.read(n).decode('utf-8'),keep_blank_values=True,max_num_fields=100)
+   if len({k for k,v in pairs})!=len(pairs):return self.send_error(400)
+   fields=dict(pairs);oid=fields.get('m_payment_id','')
+   if not re.fullmatch(r'[0-9a-f]{12}',oid):return self.send_error(400)
+   with db() as c:
+    c.execute('BEGIN IMMEDIATE')
+    row=c.execute('SELECT data FROM orders WHERE id=?',(oid,)).fetchone()
+    if not row:return self.send_error(404)
+    order=json.loads(row[0]);existing=order.get('payfast_payment_id','')
+    if existing and existing!=fields.get('pf_payment_id',''):
+     return self.send_error(409)
+    if order.get('payment') not in ('PAYFAST_PENDING','PAYFAST_SANDBOX_PENDING','PAYFAST_EXPIRED','PAID_SANDBOX','PAID','PAYFAST_REVIEW'):
+     return self.send_error(409)
+    if not payfast.verify_notification(fields,pairs,expected_amount=order['total'],order_id=oid):
+     return self.send_error(400,'Payment could not be verified')
+    if not existing:
+     duplicate=any(json.loads(r[0]).get('payfast_payment_id')==fields['pf_payment_id'] for r in c.execute('SELECT data FROM orders'))
+     if duplicate:return self.send_error(409)
+    if order.get('payment') not in ('PAID','PAID_SANDBOX','PAYFAST_REVIEW'):
+     if order.get('status')=='Cancelled' or (order.get('payment_expires',time.time()+1)<time.time()):
+      order['payment']='PAYFAST_REVIEW'
+      order['payment_note']='Payment confirmed after checkout expired or cancellation. Manual reconciliation/refund required.'
+     else:order['payment']='PAID_SANDBOX' if payfast.mode()=='sandbox' else 'PAID'
+     order['payfast_payment_id']=fields['pf_payment_id']
+     order['paid_at']=time.time()
+     c.execute('UPDATE orders SET data=? WHERE id=?',(json.dumps(order),oid))
+     if order['payment']=='PAYFAST_REVIEW':
+      enqueue(c,order['contact_email'],'Other Garments: payment being reviewed',f'Payment recorded for order {oid}, but checkout expired. Contact the store. Do not place a duplicate order until reviewed.')
+     else:enqueue(c,order['contact_email'],'Other Garments: payment confirmed',f'Payment confirmed for order {oid}. Order fulfilment will follow.')
+   self.send_response(200);self.send_header('Content-Length','0');self.end_headers()
+  except (ValueError,UnicodeError,sqlite3.Error,TimeoutError,OSError):
+   logging.exception('Payfast ITN failed validation or database processing')
+   self.send_error(503)
  def handle_post(self):
   try:
    if self.headers.get('Origin') not in ((None,LOCAL_ORIGIN) if ADMIN_MODE else (None,LOCAL_ORIGIN,PUBLIC_URL)): return self.sendjson({'error':'Invalid origin'},403)
    path=urlsplit(self.path).path
-   if path not in ('/api/login','/api/logout','/api/customer/register','/api/customer/login','/api/customer/logout','/api/customer/forgot','/api/customer/resend','/api/customer/reset','/api/customer/verify','/api/customer/profile','/api/customer/password','/api/restock','/api/customer/review','/api/track','/api/orders','/api/quote','/api/admin/product','/api/admin/order','/api/admin/settings','/api/admin/review'):return self.sendjson({'error':'Not found'},404)
+   if path not in ('/api/login','/api/logout','/api/customer/register','/api/customer/login','/api/customer/logout','/api/customer/forgot','/api/customer/resend','/api/customer/reset','/api/customer/verify','/api/customer/profile','/api/customer/password','/api/restock','/api/customer/review','/api/track','/api/orders','/api/quote','/api/payment/start','/api/admin/product','/api/admin/order','/api/admin/settings','/api/admin/review'):return self.sendjson({'error':'Not found'},404)
    if not permitted(self.client_address[0],path):return self.sendjson({'error':'Too many requests. Please wait one minute.'},429)
    if self.headers.get_content_type()!='application/json':return self.sendjson({'error':'JSON required'},415)
    if self.headers.get('Transfer-Encoding'):return self.sendjson({'error':'Unsupported encoding'},400)
@@ -430,6 +520,17 @@ class Handler(SimpleHTTPRequestHandler):
      with session_lock:sessions.pop(token_digest(self.token()),None)
      c.execute('INSERT INTO admin_audit(action,created) VALUES (?,?)',('admin logout',time.time()))
      return self.sendjson({'ok':True},cookie=ADMIN_COOKIE+'=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict')
+    if path=='/api/payment/start':
+     if payfast.mode()=='demo':return self.sendjson({'error':'Payfast is not configured'},409)
+     oid=str(data.get('id',''))
+     token=str(data.get('tracking_code',''))
+     row=c.execute('SELECT data FROM orders WHERE id=?',(oid,)).fetchone()
+     order=json.loads(row[0]) if row else {}
+     if not order.get('tracking_hash') or not hmac.compare_digest(order['tracking_hash'],token_digest(token)):
+      return self.sendjson({'error':'Order not found'},404)
+     if order.get('status')!='Pending' or order.get('payment') not in ('PAYFAST_PENDING','PAYFAST_SANDBOX_PENDING'):
+      return self.sendjson({'error':'This order is no longer eligible for checkout'},409)
+     return self.sendjson({'payfast_form':payfast.checkout_form(order,PUBLIC_URL)})
     if path in ('/api/orders','/api/quote'):
      c.execute('BEGIN IMMEDIATE'); seen=set(); account=self.customer(); mode=data.get('checkout_mode','auto'); assert mode in ('guest','account','auto')
      if mode=='account' and not account:return self.sendjson({'error':'Your account session expired. Sign in again or continue as guest.'},401)
@@ -463,10 +564,17 @@ class Handler(SimpleHTTPRequestHandler):
      oid=secrets.token_hex(6); order={'id':oid,'items':lines,**quote,'delivery':delivery,'status':'Pending','payment':'TEST — unpaid','code':code,'customer':account}; email=account or str(data.get('email','')).strip().lower(); assert valid_email(email)
      contact={k:str(data.get(k,'')).strip()[:300] for k in ('name','phone','address','city','postal','payment_method')}; assert contact['name'] and contact['phone'] and (delivery=='collection' or all(contact[k] for k in ('address','city','postal')))
      assert contact['payment_method'] in ('card','instant_eft','eft','cod')
+     if payfast.mode()!='demo':assert contact['payment_method'] in ('card','instant_eft')
      if contact['payment_method']=='cod':assert False,'COD not configured'
      if delivery=='collection':contact.update(address='',city='',postal='')
-     token=secrets.token_urlsafe(24); order['tracking_hash']=token_digest(token); order['contact_email']=email; order['contact']=contact; order['created_at']=time.time(); c.execute('INSERT INTO orders VALUES (?,?)',(oid,json.dumps(order))); enqueue(c,email,'Other Garments: test order '+oid,f'Test order {oid} saved. No payment taken. Private tracking code: {token}')
+     if payfast.mode()!='demo':
+      order['payment']='PAYFAST_SANDBOX_PENDING' if payfast.mode()=='sandbox' else 'PAYFAST_PENDING'
+      order['payment_expires']=time.time()+1800
+     token=secrets.token_urlsafe(24); order['tracking_hash']=token_digest(token); order['contact_email']=email; order['contact']=contact; order['created_at']=time.time(); c.execute('INSERT INTO orders VALUES (?,?)',(oid,json.dumps(order)))
+     if payfast.mode()=='demo':enqueue(c,email,'Other Garments: test order '+oid,f'Test order {oid} saved. No payment taken. Private tracking code: {token}')
+     else:enqueue(c,email,'Other Garments: order pending payment '+oid,f'Order {oid} placed and awaiting secure payment confirmation. Private tracking code: {token}')
      result={k:v for k,v in order.items() if k not in ('tracking_hash','contact','contact_email','customer')}; result['tracking_code']=token
+     if payfast.mode()!='demo':result['payfast_form']=payfast.checkout_form(order,PUBLIC_URL)
      c.execute('INSERT INTO checkout_requests VALUES (?,?,?,?)',(token_digest(request_key),fingerprint,json.dumps(result),time.time())); return self.sendjson(result,201)
     if not self.admin(): return self.sendjson({'error':'Login required'},401)
     if path=='/api/admin/review':
@@ -502,8 +610,8 @@ class Handler(SimpleHTTPRequestHandler):
      if pid=='83' and not p.get('image_replaced') and not data.get('archived') and not data.get('image'):return self.sendjson({'error':'Upload a correct product image before restoring this listing.'},400)
      if data.get('image'):
       p['image_replaced']=True
-      raw=base64.b64decode(data['image'],validate=True); assert check_webp(raw); temp=ROOT/'images'/f'.{pid}-{secrets.token_hex(4)}.tmp'; temp.write_bytes(raw); os.replace(temp,ROOT/'images'/f'{pid}.webp')
-     assert (ROOT/'images'/f'{pid}.webp').exists(); p.update(price=price,original=p.get('original') if valid_price(p.get('original')) and p['original']>price else None,stock=stock,sold=bool(data['sold']) or stock==0,sizes=sizes,variants=variants,archived=bool(data.get('archived'))); c.execute('INSERT OR REPLACE INTO products VALUES (?,?)',(pid,json.dumps(p)))
+      raw=base64.b64decode(data['image'],validate=True); assert check_webp(raw); temp=UPLOADS/f'.{pid}-{secrets.token_hex(4)}.tmp'; temp.write_bytes(raw); os.replace(temp,UPLOADS/f'{pid}.webp')
+     assert (UPLOADS/f'{pid}.webp').exists() or (ROOT/'images'/f'{pid}.webp').exists(); p.update(price=price,original=p.get('original') if valid_price(p.get('original')) and p['original']>price else None,stock=stock,sold=bool(data['sold']) or stock==0,sizes=sizes,variants=variants,archived=bool(data.get('archived'))); c.execute('INSERT OR REPLACE INTO products VALUES (?,?)',(pid,json.dumps(p)))
      if was_out and not p.get('archived') and not unavailable(p):
       for alert in c.execute('SELECT email FROM restock_alerts WHERE product=?',(pid,)).fetchall():
        enqueue(c,alert[0],'Other Garments: Back in stock',f"{p['name']} is available again. Check current sizes and availability: {os.environ.get('OG_PUBLIC_URL',f'http://localhost:{STORE_PORT}').rstrip('/')}/product.html?id={pid}")
@@ -513,6 +621,8 @@ class Handler(SimpleHTTPRequestHandler):
      c.execute('BEGIN IMMEDIATE'); assert data['status'] in ('Pending','Processing','Shipped','Delivered','Cancelled','Ready for collection','Collected'); r=c.execute('SELECT data FROM orders WHERE id=?',(data['id'],)).fetchone(); assert r; order=json.loads(r[0]);
      transitions={'Pending':{'Processing','Cancelled'},'Processing':{'Shipped','Ready for collection','Cancelled'},'Shipped':{'Delivered'},'Ready for collection':{'Collected','Cancelled'},'Delivered':set(),'Collected':set(),'Cancelled':set()}
      assert data['status']==order['status'] or data['status'] in transitions.get(order['status'],set())
+     if payfast.mode()!='demo' and order.get('payment') in ('PAYFAST_PENDING','PAYFAST_SANDBOX_PENDING','PAYFAST_EXPIRED','PAYFAST_REVIEW') and data['status'] not in ('Pending','Cancelled'):
+      return self.sendjson({'error':'The gateway has not verified this payment. Do not fulfil the order.'},409)
      if data['status'] in ('Shipped','Delivered'):assert order['delivery']=='courier'
      if data['status'] in ('Ready for collection','Collected'):assert order['delivery']=='collection'
      if data['status'] not in ('Pending','Cancelled') and not order.get('deducted'):
@@ -533,5 +643,5 @@ class Handler(SimpleHTTPRequestHandler):
   except (ValueError,KeyError,TypeError,AssertionError,OverflowError): self.sendjson({'error':'Invalid request or unavailable product'},400)
 if __name__=='__main__':
  if ADMIN_MODE:enroll_admin()
- print(f'OTHER GARMENTS V11.6 | {"PRIVATE ADMIN" if ADMIN_MODE else "STOREFRONT"} | Open {LOCAL_ORIGIN} — local test mode only',flush=True)
- ThreadingHTTPServer(('127.0.0.1',PORT),Handler).serve_forever()
+ print(f'OTHER GARMENTS LAUNCH CANDIDATE | {"PRIVATE ADMIN" if ADMIN_MODE else "STOREFRONT"} | Open {LOCAL_ORIGIN} — payment mode: {payfast.mode()}',flush=True)
+ ThreadingHTTPServer((args.host,PORT),Handler).serve_forever()

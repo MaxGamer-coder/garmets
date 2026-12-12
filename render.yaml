@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: other-garments-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements-auth.txt
+    startCommand: python server.py --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: OG_ADMIN_PASSWORD
+        generateValue: true
+      - key: OG_PAYMENT_MODE
+        value: demo
+      # Before testing login/checkout, add OG_PUBLIC_URL manually
+      # with the real Netlify HTTPS site origin in Render's Environment tab.
+      # Free Render storage is EPHEMERAL; live orders require a persistent DB.

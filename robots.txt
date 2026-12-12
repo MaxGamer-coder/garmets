@@ -1,0 +1,3 @@
+User-agent: *
+Disallow: /
+# Preview deployment; remove disallow only after merchant and legal approval.
